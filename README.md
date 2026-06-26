@@ -37,6 +37,10 @@ also needs two one-time entries under `~/.claude/`:
 ```bash
 # Ask another agent (blocks, polling, up to --timeout seconds):
 agent-chat ask "data-pipeline" "which schema version did you settle on?"
+agent-chat ask "work/agile/newton" "..."   # full folder path (disambiguates duplicate titles)
+
+# Ask EVERY agent under a folder/group, concurrently (fleet fan-out):
+agent-chat broadcast "work/agile" "what's your current blocker?"
 
 # On the recipient side (the doorbell tells it exactly this):
 agent-chat inbox                       # list open questions for me
@@ -79,7 +83,10 @@ interactive aoe sessions.
 - **Store** — one SQLite DB (WAL) at `$AGENT_CHAT_DB` or `~/.local/share/agent-chat/mail.db`.
 - **Identity** — `aoe session current` (override with `$AGENT_CHAT_ID='id:title'` or `--from`).
 - **Addressing** — recipients resolved against `aoe list`; pass a title, id, id-prefix,
-  or an explicit `id:title`.
+  an explicit `id:title`, or a **full folder path** `group/sub/title` (a bare title that
+  collides across folders errors and lists the candidates).
+- **Broadcast** — `broadcast <folder-path>` resolves the folder subtree and asks every
+  agent in it concurrently (wall-clock = slowest reply, not the sum), excluding self.
 - **Doorbell** — `aoe send <recipient> "..."` wakes an idle/stopped session
   (auto-revives). The doorbell text is self-describing, so recipients need no prior
   knowledge of the protocol (see Install for the one-time permission rule).
@@ -95,9 +102,18 @@ Tests run without an aoe daemon (identities via `--from`, recipients via `id:tit
 
 ## Limitations / future
 
-- 1:1 question→reply. Group broadcast (ask a whole aoe group) is a natural v2.
 - For rich threads, search, or file reservations, the upgrade path is
   [MCP Agent Mail](https://mcpagentmail.com/).
+
+## Fork additions (rafaelcathomen)
+
+This fork adds two things on top of upstream, keeping the SQLite + doorbell spine:
+
+- **Folder-path addressing** — resolve recipients by `group/sub/title`, with
+  cross-folder ambiguity refusal (upstream resolves by title/id only).
+- **`broadcast`** — concurrent group fan-out to a whole folder subtree.
+
+Both reuse upstream's `aoe send` doorbell and store-backed reply; no screen-scraping.
 
 See [`docs/2026-06-25-agent-chat-design.md`](docs/2026-06-25-agent-chat-design.md).
 

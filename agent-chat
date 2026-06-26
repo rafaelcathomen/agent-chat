@@ -12,6 +12,7 @@ Storage:  $AGENT_CHAT_DB  or  ~/.local/share/agent-chat/mail.db
 Identity: $AGENT_CHAT_ID ('id:title')  or  `aoe session current`  or  --from
 """
 import argparse
+import concurrent.futures as cf
 import json
 import os
 import sqlite3
@@ -97,10 +98,14 @@ def identity_from_args(args):
     return self_identity()
 
 
+def _full_path(s):
+    """`<group>/<title>` for a session, e.g. 'work/agile/newton'."""
+    g = (s.get("group") or "").strip("/")
+    return f"{g}/{s['title']}" if g else s["title"]
+
+
 def _candidates(sessions):
-    return "\n".join(
-        f"    {s['title']}  ({s['id'][:12]})  [{s.get('group', '')}]" for s in sessions
-    )
+    return "\n".join(f"    {_full_path(s)}  ({s['id'][:12]})" for s in sessions)
 
 
 def resolve_recipient(spec):
@@ -109,17 +114,26 @@ def resolve_recipient(spec):
         sid, _, title = spec.partition(":")
         return sid, (title or sid)
     sessions = aoe_json(["list"])
-    for pred in (
-        lambda s: s["title"].lower() == spec.lower(),
-        lambda s: s["id"] == spec,
-        lambda s: s["id"].startswith(spec),
-        lambda s: spec.lower() in s["title"].lower(),
-    ):
+    key = spec.strip("/")
+    # Most-specific first: exact id, then folder path, then title, then fuzzy.
+    # Folder-aware so two agents that share a title in different folders are
+    # addressable as 'group/sub/title' — and a bare title that collides across
+    # folders errors with the full paths listed instead of guessing.
+    preds = [
+        ("by id", lambda s: s["id"] == spec),
+        ("by full path", lambda s: _full_path(s) == key),
+        ("by path suffix", lambda s: "/" in key and _full_path(s).endswith("/" + key)),
+        ("by title", lambda s: s["title"].lower() == spec.lower()),
+        ("by id prefix", lambda s: s["id"].startswith(spec)),
+        ("by title substring", lambda s: spec.lower() in s["title"].lower()),
+    ]
+    for how, pred in preds:
         matches = [s for s in sessions if pred(s)]
         if len(matches) == 1:
             return matches[0]["id"], matches[0]["title"]
         if len(matches) > 1:
-            die(f"'{spec}' is ambiguous. Candidates:\n{_candidates(matches)}")
+            die(f"'{spec}' is ambiguous ({how}). Use the full folder path or id:\n"
+                f"{_candidates(matches)}")
     die(f"no aoe session matches '{spec}'. Known sessions:\n{_candidates(sessions)}")
 
 
@@ -165,58 +179,44 @@ EXIT_ANSWERED = 0
 EXIT_NO_ANSWER = 3  # pending (timed out) or skipped (undeliverable, --no-revive)
 
 
-def _ask_result(args, status, msg_id, thread_id, reply_row):
-    """Render an `ask` outcome and return its exit code.
-    status: answered (0) | pending (3) | skipped (3)."""
-    if args.json:
-        obj = {"status": status, "msg_id": msg_id, "thread_id": thread_id,
-               "reply": reply_row["body"] if reply_row is not None else None}
-        if reply_row is not None:
-            obj["reply_id"] = reply_row["id"]
-            obj["from"] = reply_row["from_title"]
-        print(json.dumps(obj))
-    elif status == "answered":
-        _print_reply(reply_row)
-    elif status == "skipped":
-        print(f"agent-chat: msg {msg_id[:8]} not delivered (recipient not live, "
-              f"--no-revive) — skipped.", file=sys.stderr)
-    else:
-        print(f"agent-chat: no reply yet — msg {msg_id[:8]} pending. The reply will be "
-              f"delivered to you when it arrives (or run: agent-chat replies).",
-              file=sys.stderr)
-    return EXIT_ANSWERED if status == "answered" else EXIT_NO_ANSWER
+def _run_ask(from_id, from_title, to_id, to_title, question, timeout,
+             thread_id=None, do_doorbell=True, revive=True):
+    """Post one question, ring the doorbell, and block-poll for the reply.
 
-
-# ------------------------------------------------------------------------- commands
-def cmd_ask(args):
+    Self-contained (opens its own SQLite connection — WAL makes concurrent
+    connections safe), so it can run in a thread pool for `broadcast`. Returns a
+    result dict; never raises for a per-recipient outcome. status is one of
+    answered | pending | skipped.
+    """
     conn = connect()
-    from_id, from_title = identity_from_args(args)
-    to_id, to_title = resolve_recipient(args.recipient)
     msg_id = uuid.uuid4().hex
-    thread_id = args.thread or msg_id
-    deadline = time.time() + args.timeout
+    thread_id = thread_id or msg_id
+    deadline = time.time() + timeout
+
+    def result(status, reply_row=None):
+        return {"to_id": to_id, "to_title": to_title, "status": status,
+                "msg_id": msg_id, "thread_id": thread_id,
+                "reply": reply_row["body"] if reply_row is not None else None,
+                "reply_from": reply_row["from_title"] if reply_row is not None else None,
+                "reply_id": reply_row["id"] if reply_row is not None else None}
+
     with conn:
         _insert(conn, id=msg_id, thread_id=thread_id, from_id=from_id,
                 from_title=from_title, to_id=to_id, to_title=to_title, kind="question",
-                in_reply_to=None, body=args.question, status="unread",
+                in_reply_to=None, body=question, status="unread",
                 created_at=now_iso(), blocking_until=deadline)
-
     text = (
         f"[agent-chat] New question from {from_title} ({from_id}).\n\n"
-        f"{args.question}\n\n"
+        f"{question}\n\n"
         f"To answer, run:\n  agent-chat reply {msg_id} \"<your answer>\"\n\n"
         f"(Another AI agent in the aoe fleet is asking you directly — "
         f"answer from your project's knowledge.)"
     )
-    delivered = doorbell(to_id, text, enabled=not args.no_doorbell, revive=not args.no_revive)
-    if not delivered and args.no_revive:
+    delivered = doorbell(to_id, text, enabled=do_doorbell, revive=revive)
+    if not delivered and not revive:
         with conn:
             conn.execute("UPDATE messages SET blocking_until=0 WHERE id=?", (msg_id,))
-        return _ask_result(args, "skipped", msg_id, thread_id, None)
-
-    if not args.json:
-        print(f"agent-chat: asked {to_title} (msg {msg_id[:8]}); "
-              f"waiting up to {int(args.timeout)}s...", file=sys.stderr)
+        return result("skipped")
 
     while time.time() < deadline:
         row = _find_reply(conn, msg_id)
@@ -224,17 +224,83 @@ def cmd_ask(args):
             with conn:
                 conn.execute("UPDATE messages SET status='consumed' WHERE id=?",
                              (row["id"],))
-            return _ask_result(args, "answered", msg_id, thread_id, row)
+            return result("answered", row)
         time.sleep(POLL_INTERVAL)
 
-    # timeout: final check, then arm async fallback
+    # timeout: final check, then arm async fallback (reply doorbells the asker later)
     with conn:
         row = _find_reply(conn, msg_id)
         if row:
             conn.execute("UPDATE messages SET status='consumed' WHERE id=?", (row["id"],))
-            return _ask_result(args, "answered", msg_id, thread_id, row)
+            return result("answered", row)
         conn.execute("UPDATE messages SET blocking_until=0 WHERE id=?", (msg_id,))
-    return _ask_result(args, "pending", msg_id, thread_id, None)
+    return result("pending")
+
+
+def _render_ask(args, res):
+    if args.json:
+        obj = {"status": res["status"], "msg_id": res["msg_id"],
+               "thread_id": res["thread_id"], "reply": res["reply"]}
+        if res["reply"] is not None:
+            obj["reply_id"] = res["reply_id"]
+            obj["from"] = res["reply_from"]
+        print(json.dumps(obj))
+    elif res["status"] == "answered":
+        print(f"\n--- reply from {res['reply_from']} ---\n{res['reply']}")
+    elif res["status"] == "skipped":
+        print(f"agent-chat: msg {res['msg_id'][:8]} not delivered (recipient not live, "
+              f"--no-revive) — skipped.", file=sys.stderr)
+    else:
+        print(f"agent-chat: no reply yet — msg {res['msg_id'][:8]} pending. The reply will "
+              f"be delivered to you when it arrives (or run: agent-chat replies).",
+              file=sys.stderr)
+    return EXIT_ANSWERED if res["status"] == "answered" else EXIT_NO_ANSWER
+
+
+# ------------------------------------------------------------------------- commands
+def cmd_ask(args):
+    from_id, from_title = identity_from_args(args)
+    to_id, to_title = resolve_recipient(args.recipient)
+    if not args.json:
+        print(f"agent-chat: asked {to_title} (waiting up to {int(args.timeout)}s)...",
+              file=sys.stderr)
+    res = _run_ask(from_id, from_title, to_id, to_title, args.question, args.timeout,
+                   args.thread, not args.no_doorbell, not args.no_revive)
+    return _render_ask(args, res)
+
+
+def cmd_broadcast(args):
+    """Ask every agent under a folder/group subtree, concurrently."""
+    from_id, from_title = identity_from_args(args)
+    sessions = aoe_json(["list"])
+    path = args.group.strip("/").rstrip("*").rstrip("/")
+    targets = [s for s in sessions
+               if ((s.get("group") or "").strip("/") == path
+                   or (s.get("group") or "").strip("/").startswith(path + "/"))
+               and s["id"] != from_id]  # never broadcast to self
+    if not targets:
+        die(f"no aoe sessions under group '{path}' (other than yourself)")
+    if not args.json:
+        print(f"agent-chat: broadcasting to {len(targets)} agents under '{path}' "
+              f"(up to {int(args.timeout)}s)...", file=sys.stderr)
+    workers = min(len(targets), args.max_parallel)
+    results = []
+    with cf.ThreadPoolExecutor(max_workers=workers) as ex:
+        futs = [ex.submit(_run_ask, from_id, from_title, s["id"], s["title"],
+                          args.question, args.timeout, None,
+                          not args.no_doorbell, not args.no_revive) for s in targets]
+        for fut in cf.as_completed(futs):
+            results.append(fut.result())
+    results.sort(key=lambda r: r["to_title"])
+    if args.json:
+        print(json.dumps(results, indent=2))
+    else:
+        for r in results:
+            print(f"\n── {r['to_title']}  [{r['status']}]")
+            print(r["reply"] or f"   (no answer: {r['status']})")
+    answered = sum(1 for r in results if r["status"] == "answered")
+    print(f"agent-chat: {answered}/{len(results)} answered", file=sys.stderr)
+    return EXIT_ANSWERED if answered == len(results) else EXIT_NO_ANSWER
 
 
 def cmd_reply(args):
@@ -353,6 +419,20 @@ def main(argv=None):
                    help="don't wake a stopped recipient; skip instead of reviving it")
     a.add_argument("--no-doorbell", action="store_true")
     a.set_defaults(func=cmd_ask)
+
+    b = sub.add_parser("broadcast",
+                       help="ask every agent in a folder/group subtree, concurrently")
+    b.add_argument("group", help="group/folder path, e.g. 'work/agile' (matches the subtree)")
+    b.add_argument("question")
+    b.add_argument("--timeout", type=float, default=120.0,
+                   help="seconds to block per recipient (default 120)")
+    b.add_argument("--max-parallel", type=int, default=8)
+    b.add_argument("--json", action="store_true",
+                   help="emit a JSON array of per-recipient result objects")
+    b.add_argument("--no-revive", action="store_true",
+                   help="skip stopped recipients instead of reviving them")
+    b.add_argument("--no-doorbell", action="store_true")
+    b.set_defaults(func=cmd_broadcast)
 
     r = sub.add_parser("reply", help="reply to a question by msg id")
     r.add_argument("msg_id")
