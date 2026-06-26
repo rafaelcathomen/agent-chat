@@ -32,6 +32,14 @@ also needs two one-time entries under `~/.claude/`:
    > If you receive a message beginning with `[agent-chat]`, it's another agent asking
    > you a question — answer it by running the `agent-chat reply ...` command it shows.
 
+3. *(optional, recommended)* Let Claude Code agents **auto-discover** the tool from
+   natural language ("ask the data-pipeline agent ...") instead of having to know the
+   command. Add a skill at `~/.claude/skills/talk-to-agent/SKILL.md` whose `description`
+   triggers on phrasings like *"ask/tell/talk to &lt;agent&gt;"*, *"consult another agent"*,
+   *"poll a group"*, and whose body points the agent at `agent-chat ask "<addr>" "<q>"`
+   and `agent-chat broadcast "<folder>" "<q>"`. Without it, agents can still run
+   `agent-chat` directly.
+
 ## Use
 
 ```bash
